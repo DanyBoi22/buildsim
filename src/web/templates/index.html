@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>District Profile Platform</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-title">
+            <h1>District Profile Platform</h1>
+            <span class="subtitle">ALKIS GIS Preparation · Synthetic Districts · DistrictGenerator · Evaluation</span>
+        </div>
+        <div class="topbar-actions">
+            <span id="workspace-badges" class="badges">Loading workspace...</span>
+            <button id="btn-refresh-all" class="btn btn-secondary" type="button">Refresh Workspace</button>
+        </div>
+    </header>
+
+    <div id="global-toast" class="toast hidden" role="status"></div>
+
+    <nav class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="tab-gis" type="button">1. Data Prep &amp; GIS</button>
+        <button class="tab-btn" data-tab="tab-synthetic" type="button">2. Synthetic District</button>
+        <button class="tab-btn" data-tab="tab-user" type="button">3. User Scenario</button>
+        <button class="tab-btn" data-tab="tab-simulation" type="button">4. Simulation</button>
+        <button class="tab-btn" data-tab="tab-results" type="button">5. Results &amp; Evaluation</button>
+    </nav>
+
+    <main class="container">
+        <!-- ======================== TAB 1: DATA PREP & GIS ======================== -->
+        <section id="tab-gis" class="tab-panel active">
+            <div class="grid-2">
+                <div class="card">
+                    <h2>Upload Workspace File</h2>
+                    <p class="hint">Upload raw ALKIS datasets (.parquet, .geojson, .gpkg, .shp, .gml), .env configs, or pre-built scenario CSVs directly into the project workspace.</p>
+                    <form id="form-upload" class="form-grid">
+                        <label>
+                            Target Folder
+                            <select id="upload-bucket" name="target_bucket">
+                                <option value="raw">data/raw/ (Raw GIS &amp; .env)</option>
+                                <option value="filtered_gis">data/interim/filtered_gis/ (Filtered GIS)</option>
+                                <option value="scenarios">data/interim/scenarios/ (Scenario CSV)</option>
+                            </select>
+                        </label>
+                        <label>
+                            Select File
+                            <input id="upload-file" type="file" name="file" required>
+                        </label>
+                        <div class="form-actions">
+                            <button class="btn btn-primary" type="submit">Upload File</button>
+                        </div>
+                    </form>
+                    <div id="upload-output" class="output-box hidden"></div>
+                </div>
+
+                <div class="card">
+                    <h2>Workspace Data Inventory</h2>
+                    <p class="hint">Files stored under <code>data/raw/</code> and <code>data/interim/</code> are immediately available across all pipeline tabs and notebooks.</p>
+                    <div id="inventory-list" class="inventory-list"></div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>Prepare &amp; Filter Interim GIS Dataset</h2>
+                <p class="hint">Filter raw or interim ALKIS datasets by residential codes, electricity availability, TABULA archetype, or row count limit, and persist to <code>data/interim/filtered_gis/</code>.</p>
+                <form id="form-gis-filter" class="form-grid cols-3">
+                    <label>
+                        Source GIS File
+                        <select id="filter-source" class="select-gis-all" required></select>
+                    </label>
+                    <label>
+                        Output Name (stem)
+                        <input id="filter-output-name" type="text" placeholder="filtered_mfh_elec_5" required>
+                    </label>
+                    <label>
+                        Output Format
+                        <select id="filter-output-format">
+                            <option value="parquet">GeoParquet (.parquet)</option>
+                            <option value="geojson">GeoJSON (.geojson)</option>
+                            <option value="gpkg">GeoPackage (.gpkg)</option>
+                            <option value="csv">CSV without geometry (.csv)</option>
+                        </select>
+                    </label>
+
+                    <label class="checkbox-label">
+                        <input id="filter-req-elec" type="checkbox" checked>
+                        Require positive electricity data
+                    </label>
+                    <label>
+                        Electricity Column
+                        <input id="filter-elec-col" type="text" value="elec_value">
+                    </label>
+                    <label>
+                        Unit Multiplier to kWh/yr
+                        <input id="filter-elec-mult" type="number" step="any" value="1.0">
+                    </label>
+
+                    <label class="checkbox-label">
+                        <input id="filter-high-conf" type="checkbox">
+                        Only <code>elec_high_confidence == True</code>
+                    </label>
+                    <label class="checkbox-label">
+                        <input id="filter-keep-solar" type="checkbox" checked>
+                        Preserve optional <code>solar_pvarea_value</code>
+                    </label>
+                    <label>
+                        Trim to Max Buildings (optional)
+                        <input id="filter-limit-rows" type="number" min="1" placeholder="All matching rows">
+                    </label>
+
+                    <label class="checkbox-label">
+                        <input id="filter-random-sample" type="checkbox">
+                        Random sample when trimming
+                    </label>
+                    <label>
+                        Sample Seed
+                        <input id="filter-seed" type="number" value="42">
+                    </label>
+                    <fieldset class="inline-fieldset">
+                        <legend>TABULA Archetypes (empty = all residential)</legend>
+                        <div class="checkbox-row" id="filter-archetypes">
+                            {% for arch in residential_archetypes %}
+                            <label class="chip">
+                                <input type="checkbox" value="{{ arch }}" {% if arch == 'MFH' %}checked{% endif %}>
+                                {{ arch }}
+                            </label>
+                            {% endfor %}
+                        </div>
+                    </fieldset>
+
+                    <div class="form-actions span-all">
+                        <button class="btn btn-primary" type="submit">Filter &amp; Save Interim GIS</button>
+                    </div>
+                </form>
+                <div id="gis-filter-output" class="output-box hidden"></div>
+            </div>
+
+            <div class="card">
+                <h2>GIS -&gt; DistrictGenerator Preprocessor</h2>
+                <p class="hint">Converts any standardized ALKIS GIS file into an 18-column DistrictGenerator scenario CSV and identifier report under <code>data/interim/scenarios/</code> using unified TABULA geometry factors.</p>
+                <form id="form-gis-preprocess" class="form-grid cols-3">
+                    <label>
+                        Source GIS File
+                        <select id="prep-source" class="select-gis-all" required></select>
+                    </label>
+                    <label>
+                        Scenario Name (optional)
+                        <input id="prep-scenario-name" type="text" placeholder="Defaults to {file_stem}_dg">
+                    </label>
+                    <label>
+                        Default Retrofit Level
+                        <select id="prep-retrofit">
+                            {% for r in retrofit_levels %}
+                            <option value="{{ r.code }}">{{ r.code }} - {{ r.label }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <label>
+                        PV Area Column (optional)
+                        <input id="prep-pv-field" type="text" value="solar_pvarea_value">
+                    </label>
+                    <label>
+                        Space Heater
+                        <input id="prep-heater" type="text" value="HP">
+                    </label>
+                    <label>
+                        DHW Heater
+                        <input id="prep-dhw-heater" type="text" value="EH_DHW">
+                    </label>
+                    <div class="form-actions span-all">
+                        <button class="btn btn-primary" type="submit">Generate DistrictGenerator Scenario</button>
+                    </div>
+                </form>
+                <div id="gis-preprocess-output" class="output-box hidden"></div>
+            </div>
+        </section>
+
+        <!-- ======================== TAB 2: SYNTHETIC DISTRICT ======================== -->
+        <section id="tab-synthetic" class="tab-panel">
+            <div class="grid-2">
+                <div class="card">
+                    <h2>Step A: Profile Real ALKIS District</h2>
+                    <p class="hint">Computes archetype shares, conditional TABULA epoch distributions, and nested footprint area statistics into <code>data/interim/profiles/</code>.</p>
+                    <form id="form-profiler" class="form-grid">
+                        <label>
+                            Source GIS File
+                            <select id="prof-source" class="select-gis-all" required></select>
+                        </label>
+                        <label>
+                            District Name
+                            <input id="prof-district-name" type="text" value="hamburg_residential" required>
+                        </label>
+                        <label>
+                            Optional Border Polygon JSON (list of [lon, lat] pairs)
+                            <textarea id="prof-border-json" rows="3" placeholder="Leave empty to profile entire dataset"></textarea>
+                        </label>
+                        <div class="form-actions">
+                            <button class="btn btn-primary" type="submit">Run District Profiler</button>
+                        </div>
+                    </form>
+                    <div id="profiler-output" class="output-box hidden"></div>
+                </div>
+
+                <div class="card">
+                    <h2>Step B: Generate Synthetic ALKIS District</h2>
+                    <p class="hint">Samples synthetic EPSG:25832 building footprints from a saved JSON profile into <code>data/interim/filtered_gis/</code> and optionally generates a scenario CSV.</p>
+                    <form id="form-synth-gen" class="form-grid cols-2">
+                        <label class="span-all">
+                            Saved District Profile JSON
+                            <select id="synth-profile" class="select-profiles" required></select>
+                        </label>
+                        <label>
+                            Synthetic District Name
+                            <input id="synth-name" type="text" value="synthetic_district" required>
+                        </label>
+                        <label>
+                            Number of Buildings
+                            <input id="synth-count" type="number" min="1" max="50000" value="30" required>
+                        </label>
+                        <label>
+                            Random Seed
+                            <input id="synth-seed" type="number" value="42">
+                        </label>
+                        <label>
+                            Default Retrofit Level
+                            <select id="synth-retrofit">
+                                {% for r in retrofit_levels %}
+                                <option value="{{ r.code }}">{{ r.code }} - {{ r.label }}</option>
+                                {% endfor %}
+                            </select>
+                        </label>
+                        <label class="checkbox-label">
+                            <input id="synth-dg-only" type="checkbox" checked>
+                            Restrict to DG-supported TABULA types/years
+                        </label>
+                        <label class="checkbox-label">
+                            <input id="synth-solar" type="checkbox">
+                            Include default solar PV roof areas
+                        </label>
+                        <label class="checkbox-label span-all">
+                            <input id="synth-also-scenario" type="checkbox" checked>
+                            Immediately preprocess into DistrictGenerator scenario CSV
+                        </label>
+                        <div class="form-actions span-all">
+                            <button class="btn btn-primary" type="submit">Generate Synthetic District</button>
+                        </div>
+                    </form>
+                    <div id="synth-output" class="output-box hidden"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ======================== TAB 3: USER SCENARIO BUILDER ======================== -->
+        <section id="tab-user" class="tab-panel">
+            <div class="card">
+                <h2>Parametric User Scenario Builder</h2>
+                <p class="hint">Compose a DistrictGenerator scenario directly without GIS files. Each group validates against TABULA geometry coverage and writes to <code>data/interim/scenarios/</code>.</p>
+                <form id="form-user-scenario">
+                    <div class="form-grid cols-3" style="margin-bottom: 1rem;">
+                        <label>
+                            Scenario Name
+                            <input id="user-scenario-name" type="text" value="custom_study_dg" required>
+                        </label>
+                        <div class="form-actions align-end">
+                            <button id="btn-add-group" class="btn btn-secondary" type="button">+ Add Building Group</button>
+                            <button class="btn btn-primary" type="submit">Build Scenario CSV</button>
+                        </div>
+                    </div>
+
+                    <div class="table-wrap">
+                        <table id="user-groups-table">
+                            <thead>
+                                <tr>
+                                    <th>Count</th>
+                                    <th>Archetype</th>
+                                    <th>Age Input</th>
+                                    <th>Year / Epoch</th>
+                                    <th>Area Input</th>
+                                    <th>Area [m²]</th>
+                                    <th>Retrofit</th>
+                                    <th>Heater</th>
+                                    <th>PV Area [m²]</th>
+                                    <th>Gamma [°]</th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody id="user-groups-body"></tbody>
+                        </table>
+                    </div>
+                </form>
+                <div id="user-scenario-output" class="output-box hidden"></div>
+            </div>
+        </section>
+
+        <!-- ======================== TAB 4: SIMULATION RUNNER ======================== -->
+        <section id="tab-simulation" class="tab-panel">
+            <div class="grid-2">
+                <div class="card">
+                    <h2>Launch DistrictGenerator Simulation</h2>
+                    <p class="hint">Executes <code>src.simulation.run_simulation</code> asynchronously in a background worker and writes demand/generation CSVs to <code>data/results/</code>.</p>
+                    <form id="form-sim-run" class="form-grid cols-2">
+                        <label class="span-all">
+                            Scenario CSV
+                            <select id="sim-scenario" class="select-scenarios" required></select>
+                        </label>
+                        <label class="span-all">
+                            Optional .env Config (data/raw/)
+                            <select id="sim-env" class="select-env"></select>
+                        </label>
+                        <label>
+                            Random Seed (optional)
+                            <input id="sim-seed" type="number" placeholder="None">
+                        </label>
+                        <label class="checkbox-label align-end">
+                            <input id="sim-gen-pv" type="checkbox" checked>
+                            Generate PV / decentral devices
+                        </label>
+                        <div class="form-actions span-all">
+                            <button class="btn btn-primary" type="submit">Start Simulation</button>
+                        </div>
+                    </form>
+                </div>
+
+                <div class="card">
+                    <h2>Background Simulation Jobs</h2>
+                    <p class="hint">Active jobs poll automatically every 2 seconds. Click a completed job to view per-building summary metrics.</p>
+                    <div id="sim-jobs-list" class="jobs-list">No simulation jobs submitted yet.</div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>Per-Building Simulation Summary</h2>
+                <div id="sim-summary-table" class="table-wrap">
+                    <p class="hint">Select or complete a simulation job to inspect flats, total occupants, envelope areas, and annual demand totals.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- ======================== TAB 5: RESULTS & EVALUATION ======================== -->
+        <section id="tab-results" class="tab-panel">
+            <div class="card">
+                <h2>Simulated Annual Energy &amp; Chart Viewer</h2>
+                <form id="form-results-plot" class="form-grid cols-4">
+                    <label>
+                        Simulated Scenario
+                        <select id="res-scenario" class="select-simulated" required></select>
+                    </label>
+                    <label>
+                        Plot View
+                        <select id="res-plot-type">
+                            {% for pt in plot_types %}
+                            <option value="{{ pt }}" {% if pt == 'energy' %}selected{% endif %}>{{ pt }}</option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    <label>
+                        Columns (comma-separated)
+                        <input id="res-cols" type="text" value="heating,elec,dhw">
+                    </label>
+                    <label>
+                        Resampling Frequency
+                        <select id="res-freq">
+                            <option value="ME" selected>Monthly (ME)</option>
+                            <option value="W">Weekly (W)</option>
+                            <option value="D">Daily (D)</option>
+                            <option value="h">Hourly (h)</option>
+                        </select>
+                    </label>
+                    <label>
+                        Start Date (optional)
+                        <input id="res-start" type="text" placeholder="2015-01-01">
+                    </label>
+                    <label>
+                        End Date (optional)
+                        <input id="res-end" type="text" placeholder="2015-01-31">
+                    </label>
+                    <div class="form-actions span-2 align-end">
+                        <button id="btn-load-annual" class="btn btn-secondary" type="button">Load Annual Table</button>
+                        <button class="btn btn-primary" type="submit">Render Chart</button>
+                    </div>
+                </form>
+
+                <div id="res-annual-table" class="table-wrap" style="margin-top: 1rem;"></div>
+                <div id="res-plot-container" class="plot-box hidden">
+                    <img id="res-plot-img" alt="Simulated District Chart">
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>Real vs. Simulated Annual Electricity Benchmark</h2>
+                <p class="hint">Links simulated <code>elec</code> totals to real-world GIS electricity consumption via <code>{scenario}_preprocessing_report.csv</code>.</p>
+                <form id="form-benchmark" class="form-grid cols-3">
+                    <label>
+                        Simulated Scenario
+                        <select id="bench-scenario" class="select-simulated" required></select>
+                    </label>
+                    <label>
+                        Real GIS Dataset
+                        <select id="bench-gis" class="select-gis-all" required></select>
+                    </label>
+                    <label>
+                        Real Electricity Column
+                        <input id="bench-elec-col" type="text" value="elec_value">
+                    </label>
+                    <label>
+                        Unit Multiplier to kWh/yr
+                        <input id="bench-elec-mult" type="number" step="any" value="1.0">
+                    </label>
+                    <label class="checkbox-label align-end">
+                        <input id="bench-high-conf" type="checkbox">
+                        Only <code>elec_high_confidence == True</code>
+                    </label>
+                    <fieldset class="inline-fieldset">
+                        <legend>Target Archetypes</legend>
+                        <div class="checkbox-row" id="bench-archetypes">
+                            {% for arch in residential_archetypes %}
+                            <label class="chip">
+                                <input type="checkbox" value="{{ arch }}" {% if arch == 'MFH' %}checked{% endif %}>
+                                {{ arch }}
+                            </label>
+                            {% endfor %}
+                        </div>
+                    </fieldset>
+                    <div class="form-actions span-all">
+                        <button class="btn btn-primary" type="submit">Run Electricity Benchmark</button>
+                    </div>
+                </form>
+
+                <div id="bench-kpis" class="kpi-grid hidden"></div>
+                <div id="bench-downloads" class="download-row hidden"></div>
+                <div id="bench-plot-container" class="plot-box hidden">
+                    <img id="bench-plot-img" alt="Real vs Simulated Electricity Comparison">
+                </div>
+                <div id="bench-table" class="table-wrap" style="margin-top: 1rem;"></div>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        window.PLATFORM_CONSTANTS = {
+            dgTypes: {{ dg_types | tojson }},
+            retrofitLevels: {{ retrofit_levels | tojson }},
+            tabulaEpochs: {{ tabula_epochs | tojson }}
+        };
+    </script>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

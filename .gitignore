@@ -1,11 +1,19 @@
+# Virtual environments & Python build caches
+.venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints
 *.pyo
-.ipynb_checkpoints/
 .vscode/
+
+# Exclude local data artifacts while preserving folder placeholders
+data/**/*
+!data/**/.gitkeep
+!data/**/
 dist/
 build/
-*.egg-info/
 results/*
 cache/*
 notebooks/data/gml/*

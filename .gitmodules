@@ -1,0 +1,3 @@
+[submodule "external/districtgenerator"]
+	path = external/districtgenerator
+	url = https://github.com/RWTH-EBC/districtgenerator
