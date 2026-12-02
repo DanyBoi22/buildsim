@@ -103,7 +103,6 @@ def create_app(
             None
         """
         context: Dict[str, Any] = {
-            "request": request,
             "dg_types": sorted(DG_TYPES),
             "residential_archetypes": sorted(RESIDENTIAL_TABULA_ARCHETYPES),
             "retrofit_levels": [
@@ -116,7 +115,12 @@ def create_app(
             ],
             "plot_types": sorted(list(PLOT_REGISTRY.keys()) + ["diagnostics"]),
         }
-        return templates.TemplateResponse("index.html", context)
+        # Pass request explicitly for Starlette 1.0+ compatibility
+        return templates.TemplateResponse(
+            request=request,
+            name="index.html",
+            context=context,
+        )
 
     @app.get("/api/health")
     def health_check(request: Request) -> Dict[str, Any]:
