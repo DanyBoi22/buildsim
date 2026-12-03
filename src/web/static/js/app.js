@@ -146,7 +146,7 @@
         document.getElementById("inventory-list").innerHTML = html;
     }
 
-    // ------------------ Tabs ------------------
+    // ------------------ Tabs & Sub-Tabs ------------------
 
     function initTabs() {
         document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -157,9 +157,36 @@
                 document.getElementById(btn.dataset.tab).classList.add("active");
             });
         });
+
+        document.querySelectorAll(".subtab-btn").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const parentPanel = btn.closest(".tab-panel");
+                if (!parentPanel) {
+                    return;
+                }
+                parentPanel.querySelectorAll(".subtab-btn").forEach((b) => b.classList.remove("active"));
+                parentPanel.querySelectorAll(".subtab-panel").forEach((p) => p.classList.remove("active"));
+                btn.classList.add("active");
+                const target = document.getElementById(btn.dataset.subtab);
+                if (target) {
+                    target.classList.add("active");
+                }
+            });
+        });
     }
 
-    // ------------------ Tab 1: Upload, GIS Filter & Preprocess ------------------
+    function selectSimulatedScenario(scenarioName) {
+        if (!scenarioName) {
+            return;
+        }
+        document.querySelectorAll(".select-simulated").forEach((selectEl) => {
+            if (Array.from(selectEl.options).some((o) => o.value === scenarioName)) {
+                selectEl.value = scenarioName;
+            }
+        });
+    }
+
+    // ------------------ GIS Upload, Filtering & Conversion ------------------
 
     function initTab1() {
         document.getElementById("form-upload").addEventListener("submit", async (e) => {
@@ -255,7 +282,7 @@
         });
     }
 
-    // ------------------ Tab 2: Synthetic District ------------------
+    // ------------------ Profiling & Synthetic Districts ------------------
 
     function initTab2() {
         document.getElementById("form-profiler").addEventListener("submit", async (e) => {
@@ -326,7 +353,7 @@
         });
     }
 
-    // ------------------ Tab 3: User Scenario Builder ------------------
+    // ------------------ User-Defined Scenario Builder ------------------
 
     function createUserGroupRow(defaults = {}) {
         const c = window.PLATFORM_CONSTANTS;
@@ -430,7 +457,7 @@
         });
     }
 
-    // ------------------ Tab 4: Simulation Runner ------------------
+    // ------------------ Simulation Runner ------------------
 
     async function refreshJobs() {
         try {
@@ -454,13 +481,19 @@
                     `<span class="hint">(${escapeHtml(job.job_id)})</span>` +
                     `${job.error ? `<div style="color:#b82c2c;font-size:0.78rem">${escapeHtml(job.error)}</div>` : ""}</div>` +
                     `<span class="status-pill status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>`;
-                div.addEventListener("click", () => renderJobSummary(job));
+                div.addEventListener("click", () => {
+                    renderJobSummary(job);
+                    if (job.status === "completed") {
+                        selectSimulatedScenario(job.scenario_name);
+                    }
+                });
                 container.appendChild(div);
 
                 if (activeJobId === job.job_id && job.status === "completed") {
+                    const completedScenario = job.scenario_name;
                     renderJobSummary(job);
                     activeJobId = null;
-                    refreshWorkspace();
+                    refreshWorkspace().then(() => selectSimulatedScenario(completedScenario));
                 }
             });
 
@@ -511,7 +544,7 @@
         });
     }
 
-    // ------------------ Tab 5: Results & Evaluation ------------------
+    // ------------------ Results & Evaluation ------------------
 
     function initTab5() {
         document.getElementById("btn-load-annual").addEventListener("click", async () => {
