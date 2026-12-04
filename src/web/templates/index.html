@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>District Profile Platform</title>
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261204">
 </head>
 <body>
     <header class="topbar">
@@ -20,6 +20,8 @@
 
     <div id="global-toast" class="toast hidden" role="status"></div>
 
+    <datalist id="inspect-column-datalist"></datalist>
+
     <nav class="tabs" role="tablist">
         <button class="tab-btn active" data-tab="tab-gis-prep" type="button">1. GIS Data Preparation</button>
         <button class="tab-btn" data-tab="tab-scenarios" type="button">2. Scenario Generation</button>
@@ -30,20 +32,22 @@
         <!-- ======================== TAB 1: GIS DATA PREPARATION ======================== -->
         <section id="tab-gis-prep" class="tab-panel active">
             <div class="subtabs" role="tablist">
-                <button class="subtab-btn active" data-subtab="subtab-gis-filter" type="button">Workspace &amp; GIS Filtering</button>
+                <button class="subtab-btn active" data-subtab="subtab-gis-workspace" type="button">Workspace &amp; Upload</button>
+                <button class="subtab-btn" data-subtab="subtab-gis-inspect" type="button">Inspect &amp; Filter GIS</button>
                 <button class="subtab-btn" data-subtab="subtab-gis-synthetic" type="button">Profiling &amp; Synthetic Districts</button>
             </div>
 
-            <div id="subtab-gis-filter" class="subtab-panel active">
+            <!-- Sub-tab 1A: Workspace & Upload -->
+            <div id="subtab-gis-workspace" class="subtab-panel active">
                 <div class="grid-2">
                     <div class="card">
                         <h2>Upload Workspace File</h2>
-                        <p class="hint">Upload raw ALKIS datasets (.parquet, .geojson, .gpkg, .shp, .gml), .env configs, or pre-built scenario CSVs directly into the project workspace.</p>
+                        <p class="hint">Upload raw ALKIS datasets (.parquet, .geojson, .gpkg, .shp, .gml, .xml), .env configs, or pre-built scenario CSVs directly into the project workspace.</p>
                         <form id="form-upload" class="form-grid">
                             <label>
                                 Target Folder
                                 <select id="upload-bucket" name="target_bucket">
-                                    <option value="raw">data/raw/ (Raw GIS &amp; .env)</option>
+                                    <option value="raw">data/raw/ (Raw GIS, XML &amp; .env)</option>
                                     <option value="filtered_gis">data/interim/filtered_gis/ (Filtered GIS)</option>
                                     <option value="scenarios">data/interim/scenarios/ (Scenario CSV)</option>
                                 </select>
@@ -61,14 +65,116 @@
 
                     <div class="card">
                         <h2>Workspace Data Inventory</h2>
-                        <p class="hint">Files stored under <code>data/raw/</code> and <code>data/interim/</code> are immediately available across all pipeline tabs and notebooks.</p>
+                        <p class="hint">Files stored under <code>data/raw/</code> and <code>data/interim/</code> are available across all tabs. Click <strong>Inspect</strong> on any GIS or XML dataset to explore its schema and rows.</p>
                         <div id="inventory-list" class="inventory-list"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Sub-tab 1B: Interactive GIS Inspector & Filter -->
+            <div id="subtab-gis-inspect" class="subtab-panel">
+                <div class="card">
+                    <h2>GIS Dataset Inspector &amp; Column Profiler</h2>
+                    <p class="hint">Inspect metadata, column null rates, unique counts, sample values, and server-side paginated slices for any Parquet, GeoDataFrame, XML, or filtered CSV saved under <code>data/</code>.</p>
+
+                    <div class="form-grid cols-4" style="margin-bottom: 0.9rem;">
+                        <label class="span-2">
+                            Dataset to Inspect
+                            <select id="inspect-source" class="select-gis-all select-inspectable"></select>
+                        </label>
+                        <label>
+                            Rows per Page
+                            <select id="inspect-page-size">
+                                <option value="25">25</option>
+                                <option value="50" selected>50</option>
+                                <option value="100">100</option>
+                                <option value="250">250</option>
+                            </select>
+                        </label>
+                        <div class="form-actions align-end">
+                            <button id="btn-run-inspect" class="btn btn-primary" type="button">Inspect Dataset</button>
+                            <button id="btn-toggle-map-slot" class="btn btn-secondary" type="button">Spatial Map Slot</button>
+                        </div>
+                    </div>
+
+                    <div id="inspect-meta" class="kpi-grid hidden"></div>
+
+                    <!-- Extensible Tier 3 Spatial Map Preview Container -->
+                    <div id="inspect-map-slot" class="spatial-slot hidden">
+                        <div class="spatial-slot-header">
+                            <div>
+                                <strong>Spatial Map Preview Slot (Tier 3 Ready)</strong>
+                                <span id="inspect-map-status" class="hint" style="margin-left: 0.5rem;">Inspect a GIS file to populate bounding-box metadata.</span>
+                            </div>
+                            <button id="btn-request-spatial-preview" class="btn btn-secondary" type="button">Request Spatial Preview</button>
+                        </div>
+                        <div id="inspect-map-meta" class="spatial-meta"></div>
+                        <div id="inspect-map-canvas" class="spatial-canvas">
+                            <p class="hint" style="margin: 0;">Viewport mount point wired to <code>POST /api/pipelines/gis/spatial-preview</code>. Register a <code>BaseSpatialPreviewProvider</code> plugin on <code>GisDatasetInspector</code> to render Matplotlib PNG or viewport GeoJSON maps here.</p>
+                        </div>
+                    </div>
+
+                    <!-- Column Schema & Profile Panel -->
+                    <details id="inspect-schema-details" class="inspector-section hidden" open>
+                        <summary>Column Schema, Null Rates &amp; Selection (<span id="inspect-col-summary">0 columns</span>)</summary>
+                        <div class="inspector-toolbar">
+                            <button id="btn-cols-all" class="btn btn-secondary" type="button">Select All</button>
+                            <button id="btn-cols-core" class="btn btn-secondary" type="button">Core ALKIS + Elec/PV</button>
+                            <button id="btn-cols-none" class="btn btn-secondary" type="button">Clear Selection</button>
+                            <button id="btn-apply-inspect" class="btn btn-primary" type="button">Apply Columns &amp; Filters</button>
+                            <span id="inspect-profile-note" class="hint" style="margin: 0 0 0 auto;"></span>
+                        </div>
+                        <div id="inspect-schema-table" class="table-wrap schema-scroll"></div>
+                    </details>
+
+                    <!-- Server-Side Attribute Filter Builder -->
+                    <div id="inspect-filters-section" class="inspector-section hidden">
+                        <div class="inspector-toolbar">
+                            <strong>Server-Side Attribute Filters</strong>
+                            <button id="btn-add-attr-filter" class="btn btn-secondary" type="button">+ Add Filter</button>
+                            <button id="btn-apply-filters" class="btn btn-primary" type="button">Apply Filters</button>
+                            <button id="btn-clear-attr-filters" class="btn btn-secondary" type="button">Clear Filters</button>
+                        </div>
+                        <div id="inspect-filters-body" class="filter-rows"></div>
+                    </div>
+
+                    <!-- Paginated Data Table -->
+                    <div id="inspect-pager" class="pager-bar hidden">
+                        <div class="pager-controls">
+                            <button id="btn-page-prev" class="btn btn-secondary" type="button">&larr; Prev</button>
+                            <span id="inspect-page-info" class="hint" style="margin: 0;">Page 1 of 1</span>
+                            <button id="btn-page-next" class="btn btn-secondary" type="button">Next &rarr;</button>
+                        </div>
+                        <div class="pager-controls">
+                            <label class="inline-label">
+                                Jump to Page
+                                <input id="inspect-page-jump" type="number" min="1" value="1" style="width: 75px;">
+                            </label>
+                            <button id="btn-page-go" class="btn btn-secondary" type="button">Go</button>
+                        </div>
+                    </div>
+
+                    <div id="inspect-table-wrap" class="table-wrap" style="margin-top: 0.75rem;">
+                        <p class="hint">Select a dataset above and click <strong>Inspect Dataset</strong> to view schema metadata, column profiles, and paginated rows.</p>
                     </div>
                 </div>
 
                 <div class="card">
                     <h2>Prepare &amp; Filter Interim GIS Dataset</h2>
-                    <p class="hint">Filter raw or interim ALKIS datasets by residential codes, electricity availability, TABULA archetype, or row count limit, and persist to <code>data/interim/filtered_gis/</code>.</p>
+                    <p class="hint">Filter raw or interim ALKIS datasets by residential codes, electricity availability, TABULA archetype, custom attribute rules, or row count limit, and persist to <code>data/interim/filtered_gis/</code>.</p>
+
+                    <div class="sync-bar">
+                        <button id="btn-sync-from-inspector" class="btn btn-secondary" type="button">Sync Source, Columns &amp; Filters from Inspector</button>
+                        <label class="checkbox-label">
+                            <input id="filter-use-inspector-filters" type="checkbox">
+                            Apply Inspector attribute filters (<span id="filter-sync-filter-count">0 active</span>)
+                        </label>
+                        <label class="checkbox-label">
+                            <input id="filter-use-inspector-columns" type="checkbox">
+                            Export only Inspector selected columns (<span id="filter-sync-col-count">all</span>)
+                        </label>
+                    </div>
+
                     <form id="form-gis-filter" class="form-grid cols-3">
                         <label>
                             Source GIS File
@@ -94,7 +200,7 @@
                         </label>
                         <label>
                             Electricity Column
-                            <input id="filter-elec-col" type="text" value="elec_value">
+                            <input id="filter-elec-col" type="text" value="elec_value" list="inspect-column-datalist">
                         </label>
                         <label>
                             Unit Multiplier to kWh/yr
@@ -142,6 +248,7 @@
                 </div>
             </div>
 
+            <!-- Sub-tab 1C: Profiling & Synthetic Districts -->
             <div id="subtab-gis-synthetic" class="subtab-panel">
                 <div class="grid-2">
                     <div class="card">
@@ -247,7 +354,7 @@
                         </label>
                         <label>
                             PV Area Column (optional)
-                            <input id="prep-pv-field" type="text" value="solar_pvarea_value">
+                            <input id="prep-pv-field" type="text" value="solar_pvarea_value" list="inspect-column-datalist">
                         </label>
                         <label>
                             Space Heater
@@ -420,7 +527,7 @@
                         </label>
                         <label>
                             Real Electricity Column
-                            <input id="bench-elec-col" type="text" value="elec_value">
+                            <input id="bench-elec-col" type="text" value="elec_value" list="inspect-column-datalist">
                         </label>
                         <label>
                             Unit Multiplier to kWh/yr
@@ -464,6 +571,6 @@
             tabulaEpochs: {{ tabula_epochs | tojson }}
         };
     </script>
-    <script src="/static/js/app.js"></script>
+    <script src="/static/js/app.js?v=20261204"></script>
 </body>
 </html>

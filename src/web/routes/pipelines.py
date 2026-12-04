@@ -1,7 +1,7 @@
 """
-FastAPI routes for workspace data preparation, file uploads, GIS filtering,
-GIS-to-DistrictGenerator preprocessing, statistical profiling, synthetic GIS
-generation, and parametric user scenario building.
+FastAPI routes for workspace data preparation, file uploads, GIS dataset
+inspection, GIS filtering, GIS-to-DistrictGenerator preprocessing, statistical
+profiling, synthetic GIS generation, and parametric user scenario building.
 """
 
 from __future__ import annotations
@@ -11,7 +11,8 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+import geopandas as gpd
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.core.constants import (
@@ -21,11 +22,18 @@ from src.core.constants import (
     RETROFIT_LEVELS,
     WOHNGEBAEUDE_CODES,
 )
+from src.core.gis_inspector import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
+    AttributeFilterCondition,
+    GisDatasetInspector,
+    SpatialPreviewRequest,
+    apply_attribute_filters,
+)
 from src.core.gis_loader import ALKISDataLoader, DataFilterConfig, DataValidationError
 from src.evaluation.comparator import (
     filter_by_tabula_archetype,
     filter_valid_electricity,
-    load_residential_with_electricity,
     save_intermediate_data,
 )
 from src.pipelines.gis_preprocessing import GisPreprocessor, GisPreprocessorConfig
@@ -46,10 +54,53 @@ from src.web.paths import (
 # Configure module-level logger
 _log = logging.getLogger(__name__)
 
+# Shared inspector instance (allows registering Tier 3 spatial preview plugins at startup)
+_GIS_INSPECTOR = GisDatasetInspector()
+
 router = APIRouter(prefix="/api/pipelines", tags=["pipelines"])
 
 
+def get_gis_inspector() -> GisDatasetInspector:
+    """
+    Return the shared GisDatasetInspector instance used by web routes.
+
+    Params:
+        None
+    Returns:
+        Shared GisDatasetInspector instance
+    Raises:
+        None
+    """
+    return _GIS_INSPECTOR
+
+
 # --- Request Contracts ---
+
+class GisInspectRequest(BaseModel):
+    """Pydantic request contract for Tier 2 GIS dataset inspection and pagination."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str = Field(..., min_length=1, description="Relative path to source GIS, XML, or CSV file under data/")
+    page: int = Field(default=1, ge=1, description="1-based page index")
+    page_size: int = Field(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE, description="Rows per page")
+    selected_columns: Optional[List[str]] = Field(
+        default=None,
+        description="Optional list of non-geometry columns to include in the returned page",
+    )  # Selected display columns
+    attribute_filters: Optional[List[AttributeFilterCondition]] = Field(
+        default=None,
+        description="Optional server-side attribute filter conditions",
+    )  # Tier 2 filter rules
+    include_profiles: bool = Field(
+        default=True,
+        description="Compute per-column null rates, unique counts, numeric bounds, and sample values",
+    )  # Column profile flag
+    include_rows: bool = Field(
+        default=True,
+        description="Return paginated tabular preview rows",
+    )  # Table rows flag
+
 
 class GisFilterRequest(BaseModel):
     """Pydantic request contract for filtering/trimming raw or interim GIS data into data/interim/filtered_gis/."""
@@ -72,6 +123,14 @@ class GisFilterRequest(BaseModel):
         default=None,
         description="Optional list of TABULA residential archetypes to keep (e.g., ['MFH'])",
     )  # Target archetypes filter
+    attribute_filters: Optional[List[AttributeFilterCondition]] = Field(
+        default=None,
+        description="Optional custom Tier 2 server-side attribute filter rules",
+    )  # Custom attribute filters
+    selected_columns: Optional[List[str]] = Field(
+        default=None,
+        description="Optional subset of columns to retain in the exported filtered dataset",
+    )  # Custom output column projection
     limit_rows: Optional[int] = Field(
         default=None,
         ge=1,
@@ -83,7 +142,7 @@ class GisFilterRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_request(self) -> "GisFilterRequest":
         """
-        Validate output format and optional target_archetypes against shared constants.
+        Validate output format, optional target_archetypes, and optional selected_columns.
 
         Params:
             None
@@ -106,6 +165,10 @@ class GisFilterRequest(BaseModel):
                     f"Allowed: {sorted(RESIDENTIAL_TABULA_ARCHETYPES)}."
                 )
             object.__setattr__(self, "target_archetypes", cleaned)
+
+        if self.selected_columns is not None:
+            cleaned_cols = [c.strip() for c in self.selected_columns if isinstance(c, str) and len(c.strip()) > 0]
+            object.__setattr__(self, "selected_columns", cleaned_cols if len(cleaned_cols) > 0 else None)
 
         return self
 
@@ -182,7 +245,7 @@ class SyntheticGenerateRequest(BaseModel):
 @router.get("/artifacts")
 def get_workspace_artifacts(request: Request) -> Dict[str, Any]:
     """
-    List all available raw, interim, profile, scenario, simulation, and evaluation files.
+    List all available raw, interim, inspectable, profile, scenario, simulation, and evaluation files.
 
     Params:
         request: Active FastAPI Request providing app.state.project_root
@@ -202,7 +265,7 @@ def upload_workspace_file(
     target_bucket: str = Form("raw"),
 ) -> Dict[str, Any]:
     """
-    Upload a raw GIS dataset, .env configuration, or pre-existing scenario CSV into the workspace.
+    Upload a raw GIS/XML dataset, .env configuration, or pre-existing scenario CSV into the workspace.
 
     Params:
         request: Active FastAPI Request
@@ -211,7 +274,6 @@ def upload_workspace_file(
     Returns:
         Dictionary with saved file metadata ('name', 'rel_path', 'size_kb', 'target_bucket')
     Raises:
-        NotImplementedError: If an .xml file is uploaded
         DataValidationError: If target_bucket, filename, or extension is unsupported
     """
     allowed_buckets = {"raw", "filtered_gis", "scenarios"}
@@ -224,9 +286,6 @@ def upload_workspace_file(
 
     safe_name = sanitize_filename(file.filename)
     suffix = Path(safe_name).suffix.lower()
-
-    if suffix == ".xml":
-        raise NotImplementedError(f"XML input files are not supported: {safe_name}")
 
     is_env_file = suffix == ".env" or safe_name.startswith(".env")
     if not is_env_file and suffix not in ALLOWED_UPLOAD_EXTENSIONS:
@@ -254,10 +313,89 @@ def upload_workspace_file(
     }
 
 
+@router.get("/gis/schema")
+def inspect_gis_schema(
+    request: Request,
+    source_path: str = Query(..., min_length=1, description="Relative path to GIS/XML/CSV file under data/"),
+    include_profiles: bool = Query(default=True, description="Include per-column null/unique/sample profiles"),
+) -> Dict[str, Any]:
+    """
+    Return fast metadata, spatial extent, and optional Tier 2 column profiles without loading table rows.
+
+    Params:
+        request: Active FastAPI Request
+        source_path: Relative path to GIS, XML, or CSV file under data/
+        include_profiles: Whether to compute column null rates, unique counts, and samples
+    Returns:
+        Serialized GisInspectResponse dictionary with empty rows
+    Raises:
+        FileNotFoundError: If source_path does not exist
+        DataValidationError: If source_path escapes data/ or has an unsupported extension
+    """
+    project_root: Path = request.app.state.project_root
+    source_file = resolve_safe_data_path(project_root, source_path, must_exist=True)
+    result = _GIS_INSPECTOR.inspect_dataset(
+        source_path=source_file,
+        page=1,
+        page_size=1,
+        include_profiles=include_profiles,
+        include_rows=False,
+    )
+    return result.model_dump(mode="json")
+
+
+@router.post("/gis/inspect")
+def inspect_gis_dataset(request: Request, payload: GisInspectRequest) -> Dict[str, Any]:
+    """
+    Inspect schema, Tier 2 column profiles, spatial extent, and paginated filtered rows for a GIS dataset.
+
+    Params:
+        request: Active FastAPI Request
+        payload: Validated GisInspectRequest specifying pagination, columns, and filters
+    Returns:
+        Serialized GisInspectResponse dictionary
+    Raises:
+        FileNotFoundError: If source_path does not exist
+        DataValidationError: If pagination, columns, or attribute filters are invalid
+    """
+    project_root: Path = request.app.state.project_root
+    source_file = resolve_safe_data_path(project_root, payload.source_path, must_exist=True)
+    result = _GIS_INSPECTOR.inspect_dataset(
+        source_path=source_file,
+        page=payload.page,
+        page_size=payload.page_size,
+        selected_columns=payload.selected_columns,
+        filters=payload.attribute_filters,
+        include_profiles=payload.include_profiles,
+        include_rows=payload.include_rows,
+    )
+    return result.model_dump(mode="json")
+
+
+@router.post("/gis/spatial-preview")
+def preview_gis_spatial(request: Request, payload: SpatialPreviewRequest) -> Dict[str, Any]:
+    """
+    Extensible Tier 3 spatial map preview endpoint delegating to registered BaseSpatialPreviewProvider plugins.
+
+    Params:
+        request: Active FastAPI Request
+        payload: Validated SpatialPreviewRequest with optional viewport bbox and attribute filters
+    Returns:
+        Provider-specific spatial preview payload dictionary
+    Raises:
+        FileNotFoundError: If source_path does not exist
+        NotImplementedError: If no Tier 3 spatial preview provider is registered yet (HTTP 501)
+        DataValidationError: If source_path or provider configuration is invalid
+    """
+    project_root: Path = request.app.state.project_root
+    source_file = resolve_safe_data_path(project_root, payload.source_path, must_exist=True)
+    return _GIS_INSPECTOR.render_spatial_preview(source_path=source_file, request=payload)
+
+
 @router.post("/gis/filter")
 def filter_gis_dataset(request: Request, payload: GisFilterRequest) -> Dict[str, Any]:
     """
-    Independently filter, classify, optionally trim, and save a GIS dataset into data/interim/filtered_gis/.
+    Independently filter, classify, apply custom attribute filters, project columns, and save a GIS dataset.
 
     Params:
         request: Active FastAPI Request
@@ -272,16 +410,16 @@ def filter_gis_dataset(request: Request, payload: GisFilterRequest) -> Dict[str,
     dirs = ensure_data_directories(project_root)
     source_file = resolve_safe_data_path(project_root, payload.source_path, must_exist=True)
 
-    # 1. Load residential buildings with optional electricity and solar attributes
+    extra_optional = _collect_optional_filter_columns(payload)
+
+    # 1. Load residential buildings with optional electricity and extra attribute columns
     if payload.require_electricity:
-        extra_cols: List[str] = []
-        if payload.only_high_confidence:
-            extra_cols.append(payload.elec_conf_col)
-        loaded_gdf, initial_count = _load_with_optional_solar(
+        extra_required = [payload.elec_conf_col] if payload.only_high_confidence else []
+        loaded_gdf, initial_count = _load_residential_with_extras(
             source_file=source_file,
             elec_col=payload.elec_col,
-            extra_cols=extra_cols,
-            preserve_solar=payload.preserve_solar_column,
+            extra_required=extra_required,
+            extra_optional=extra_optional,
         )
         filtered_gdf = filter_valid_electricity(
             gdf=loaded_gdf,
@@ -291,11 +429,10 @@ def filter_gis_dataset(request: Request, payload: GisFilterRequest) -> Dict[str,
             elec_conf_col=payload.elec_conf_col,
         )
     else:
-        opt_cols = ["solar_pvarea_value", "retrofit"] if payload.preserve_solar_column else ["retrofit"]
         loader = ALKISDataLoader(
             filter_config=DataFilterConfig(
                 keep_columns=sorted(MINIMUM_GDF_COLUMNS),
-                optional_columns=opt_cols,
+                optional_columns=extra_optional,
                 allowed_function_codes=set(WOHNGEBAEUDE_CODES),
                 drop_incomplete_rows=True,
             )
@@ -313,7 +450,16 @@ def filter_gis_dataset(request: Request, payload: GisFilterRequest) -> Dict[str,
 
     archetype_count = len(filtered_gdf)
 
-    # 3. Optional trimming or random sampling for rapid testing
+    # 3. Optional Tier 2 custom attribute filtering
+    if payload.attribute_filters is not None and len(payload.attribute_filters) > 0:
+        filtered_gdf = apply_attribute_filters(filtered_gdf, payload.attribute_filters)
+        if len(filtered_gdf) == 0:
+            raise DataValidationError("No buildings remained after applying custom attribute filters.")
+        filtered_gdf = filtered_gdf.reset_index(drop=True)
+
+    attribute_count = len(filtered_gdf)
+
+    # 4. Optional trimming or random sampling for rapid testing
     if payload.limit_rows is not None and payload.limit_rows < len(filtered_gdf):
         if payload.random_sample:
             filtered_gdf = filtered_gdf.sample(n=payload.limit_rows, random_state=payload.seed).copy()
@@ -321,7 +467,17 @@ def filter_gis_dataset(request: Request, payload: GisFilterRequest) -> Dict[str,
             filtered_gdf = filtered_gdf.head(payload.limit_rows).copy()
         filtered_gdf = filtered_gdf.reset_index(drop=True)
 
-    # 4. Persist intermediate dataset into data/interim/filtered_gis/
+    # 5. Optional custom column projection (always preserving geometry for geospatial output formats)
+    if payload.selected_columns is not None and len(payload.selected_columns) > 0:
+        filtered_gdf = _project_export_columns(
+            gdf=filtered_gdf,
+            selected_columns=payload.selected_columns,
+            output_format=payload.output_format,
+            require_electricity=payload.require_electricity,
+            elec_col=payload.elec_col,
+        )
+
+    # 6. Persist intermediate dataset into data/interim/filtered_gis/
     safe_stem = sanitize_filename(Path(payload.output_name).stem)
     out_path = dirs["filtered_gis"] / f"{safe_stem}.{payload.output_format}"
     written = save_intermediate_data(filtered_gdf, out_path)
@@ -334,6 +490,7 @@ def filter_gis_dataset(request: Request, payload: GisFilterRequest) -> Dict[str,
         "initial_rows": int(initial_count),
         "residential_valid_rows": int(residential_count),
         "archetype_filtered_rows": int(archetype_count),
+        "attribute_filtered_rows": int(attribute_count),
         "final_rows": int(len(filtered_gdf)),
         "columns": list(preview_df.columns),
         "preview": preview_records,
@@ -496,45 +653,101 @@ def build_user_scenario(request: Request, payload: UserScenarioRequest) -> Dict[
 
 # ------------------ Helper Functions ------------------
 
-def _load_with_optional_solar(
+def _collect_optional_filter_columns(payload: GisFilterRequest) -> List[str]:
+    """
+    Gather optional columns needed by solar preservation, attribute filters, and custom column selection.
+
+    Params:
+        payload: Validated GisFilterRequest
+    Returns:
+        Deduplicated list of optional column names
+    Raises:
+        None
+    """
+    cols: List[str] = ["retrofit"]
+    if payload.preserve_solar_column:
+        cols.append("solar_pvarea_value")
+    if payload.attribute_filters:
+        for cond in payload.attribute_filters:
+            if cond.column not in cols and cond.column != "geometry":
+                cols.append(cond.column)
+    if payload.selected_columns:
+        for col in payload.selected_columns:
+            if col not in cols and col != "geometry":
+                cols.append(col)
+    return cols
+
+
+def _load_residential_with_extras(
     source_file: Path,
     elec_col: str,
-    extra_cols: List[str],
-    preserve_solar: bool,
-):
+    extra_required: List[str],
+    extra_optional: List[str],
+) -> Tuple[gpd.GeoDataFrame, int]:
     """
-    Load residential GIS records requiring electricity while preserving optional solar/retrofit columns.
+    Load residential GIS records requiring electricity while preserving optional filter/projection columns.
 
     Params:
         source_file: Resolved path to GIS input file
-        elec_col: Electricity column name
-        extra_cols: Additional mandatory columns (e.g., confidence column)
-        preserve_solar: Whether to retain solar_pvarea_value as optional column when available
+        elec_col: Mandatory electricity column name
+        extra_required: Additional mandatory columns (e.g., confidence flag)
+        extra_optional: Optional attribute columns preserved when present
     Returns:
         Tuple of (loaded_gdf, initial_row_count)
     Raises:
         DataLoadError: If GIS file cannot be read
         DataValidationError: If required columns are missing
     """
-    if not preserve_solar:
-        return load_residential_with_electricity(
-            source=source_file,
-            elec_col=elec_col,
-            extra_columns=extra_cols if len(extra_cols) > 0 else None,
-            allowed_function_codes=WOHNGEBAEUDE_CODES,
-        )
-
-    keep_cols = set(MINIMUM_GDF_COLUMNS) | {elec_col.strip()} | {c.strip() for c in extra_cols}
+    keep_cols = set(MINIMUM_GDF_COLUMNS) | {elec_col.strip()} | {c.strip() for c in extra_required}
+    opt_cols = [c for c in extra_optional if c not in keep_cols]
     loader = ALKISDataLoader(
         filter_config=DataFilterConfig(
             keep_columns=sorted(keep_cols),
-            optional_columns=["solar_pvarea_value", "retrofit"],
+            optional_columns=opt_cols,
             allowed_function_codes=set(WOHNGEBAEUDE_CODES),
             drop_incomplete_rows=True,
         )
     )
     gdf, _, initial_count = loader.load(source=source_file)
     return gdf, initial_count
+
+
+def _project_export_columns(
+    gdf: gpd.GeoDataFrame,
+    selected_columns: List[str],
+    output_format: str,
+    require_electricity: bool,
+    elec_col: str,
+) -> gpd.GeoDataFrame:
+    """
+    Project filtered GeoDataFrame to user-selected columns while preserving geometry for spatial formats.
+
+    Params:
+        gdf: Filtered GeoDataFrame
+        selected_columns: Ordered list of user-selected columns from the inspector
+        output_format: Target export format ('parquet', 'geojson', 'gpkg', or 'csv')
+        require_electricity: Whether normalized 'real_elec_kwh' was generated
+        elec_col: Source electricity column name
+    Returns:
+        Projected GeoDataFrame (or DataFrame slice wrapped as GeoDataFrame when geometry retained)
+    Raises:
+        DataValidationError: If none of the selected columns exist in the filtered dataset
+    """
+    available = set(gdf.columns)
+    keep: List[str] = [col for col in selected_columns if col in available and col != "geometry"]
+
+    if require_electricity and "real_elec_kwh" in available and "real_elec_kwh" not in keep:
+        if elec_col in keep:
+            keep.append("real_elec_kwh")
+
+    if len(keep) == 0:
+        raise DataValidationError("None of the selected_columns exist in the filtered dataset.")
+
+    if output_format != "csv" and "geometry" in available:
+        keep.append("geometry")
+        return gpd.GeoDataFrame(gdf[keep].copy(), geometry="geometry", crs=gdf.crs)
+
+    return gdf[keep].copy()
 
 
 def _serialize_artifact(artifact: Any, project_root: Path) -> Dict[str, Any]:

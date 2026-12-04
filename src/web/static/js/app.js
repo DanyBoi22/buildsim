@@ -4,10 +4,50 @@
     let pollTimer = null;
     let activeJobId = null;
 
+    // Shared Tier 2 GIS Inspector state
+    const CORE_ALKIS_COLUMNS = new Set([
+        "identifier",
+        "gebaeudefunktion",
+        "grundflaeche",
+        "grundflaeche_uom",
+        "baujahr",
+        "elec_value",
+        "elec_high_confidence",
+        "solar_pvarea_value",
+        "retrofit",
+        "real_elec_kwh",
+    ]);
+
+    const FILTER_OPERATORS = [
+        ["eq", "== (equals)"],
+        ["neq", "!= (not equals)"],
+        ["gt", "> (greater than)"],
+        ["gte", ">= (at least)"],
+        ["lt", "< (less than)"],
+        ["lte", "<= (at most)"],
+        ["contains", "contains (text)"],
+        ["in", "in (comma list)"],
+        ["not_null", "is not null"],
+        ["is_null", "is null"],
+    ];
+
+    const inspectorState = {
+        sourcePath: null,
+        page: 1,
+        totalPages: 1,
+        columns: [],
+        selectedColumns: [],
+        spatialExtent: null,
+        availableSpatialProviders: [],
+    };
+
     // ------------------ Utilities ------------------
 
     function showToast(message, isError = false) {
         const el = document.getElementById("global-toast");
+        if (!el) {
+            return;
+        }
         el.textContent = message;
         el.className = `toast ${isError ? "toast-err" : "toast-ok"}`;
         clearTimeout(el._timer);
@@ -82,17 +122,42 @@
         );
     }
 
+    function deduplicateByPath(items) {
+        const seen = new Map();
+        (items || []).forEach((item) => {
+            if (item && item.rel_path && !seen.has(item.rel_path)) {
+                seen.set(item.rel_path, item);
+            }
+        });
+        return Array.from(seen.values()).sort((a, b) => String(a.rel_path).localeCompare(String(b.rel_path)));
+    }
+
     // ------------------ Workspace Refresh ------------------
 
     async function refreshWorkspace() {
         try {
             const artifacts = await apiJson("/api/pipelines/artifacts");
-            const allGis = [
-                ...(artifacts.raw_gis || []),
-                ...(artifacts.filtered_gis || []).filter((f) => !f.name.endsWith(".csv")),
-            ];
+            const rawGis = artifacts.raw_gis || [];
+            const filteredGis = artifacts.filtered_gis || [];
+            const inspectable =
+                Array.isArray(artifacts.inspectable_gis) && artifacts.inspectable_gis.length > 0
+                    ? artifacts.inspectable_gis
+                    : deduplicateByPath([...rawGis, ...filteredGis]);
 
+            // Pipeline GIS selectors include raw, filtered, and any spatial file in data/ (excluding XML/CSV)
+            const extraSpatial = inspectable.filter((f) => {
+                const lower = String(f.name || "").toLowerCase();
+                return !lower.endsWith(".xml") && !lower.endsWith(".csv");
+            });
+            const allGis = deduplicateByPath([
+                ...rawGis,
+                ...filteredGis.filter((f) => !String(f.name || "").toLowerCase().endsWith(".csv")),
+                ...extraSpatial,
+            ]);
+
+            // Populate pipeline GIS selects first, then override #inspect-source (.select-inspectable) with full list
             populateSelect(".select-gis-all", allGis, "rel_path", (f) => `${f.rel_path} (${f.size_kb} KB)`);
+            populateSelect(".select-inspectable", inspectable, "rel_path", (f) => `${f.rel_path} (${f.size_kb} KB)`);
             populateSelect(".select-profiles", artifacts.profiles || [], "rel_path", (f) => f.name);
             populateSelect(".select-scenarios", artifacts.scenarios || [], "rel_path", (f) => f.name);
             populateSelect(".select-env", artifacts.env_files || [], "rel_path", (f) => f.name, true);
@@ -104,30 +169,40 @@
             );
 
             const badges = document.getElementById("workspace-badges");
-            badges.textContent =
-                `Raw GIS: ${(artifacts.raw_gis || []).length} | ` +
-                `Filtered GIS: ${(artifacts.filtered_gis || []).length} | ` +
-                `Profiles: ${(artifacts.profiles || []).length} | ` +
-                `Scenarios: ${(artifacts.scenarios || []).length} | ` +
-                `Simulated: ${(artifacts.simulated_scenarios || []).length}`;
+            if (badges) {
+                badges.textContent =
+                    `Inspectable Data: ${inspectable.length} | ` +
+                    `Raw GIS: ${rawGis.length} | ` +
+                    `Filtered GIS: ${filteredGis.length} | ` +
+                    `Profiles: ${(artifacts.profiles || []).length} | ` +
+                    `Scenarios: ${(artifacts.scenarios || []).length} | ` +
+                    `Simulated: ${(artifacts.simulated_scenarios || []).length}`;
+            }
 
-            renderInventory(artifacts);
+            renderInventory(artifacts, inspectable);
             await refreshJobs();
         } catch (err) {
+            console.error("Workspace refresh failed:", err);
             showToast(`Workspace refresh failed: ${err.message}`, true);
         }
     }
 
-    function renderInventory(artifacts) {
+    function renderInventory(artifacts, inspectable) {
+        const rawGis = artifacts.raw_gis || [];
+        const filteredGis = artifacts.filtered_gis || [];
+        const coveredPaths = new Set([...rawGis, ...filteredGis].map((f) => f.rel_path));
+        const otherInspectable = (inspectable || []).filter((f) => !coveredPaths.has(f.rel_path));
+
         const groups = [
-            ["Raw GIS (data/raw)", artifacts.raw_gis || []],
-            ["Filtered / Synthetic GIS (data/interim/filtered_gis)", artifacts.filtered_gis || []],
-            ["District Profiles (data/interim/profiles)", artifacts.profiles || []],
-            ["Scenarios (data/interim/scenarios)", artifacts.scenarios || []],
-            ["Evaluations (data/results/evaluations)", artifacts.evaluations || []],
+            ["Raw GIS (data/raw)", rawGis, true],
+            ["Filtered / Synthetic GIS (data/interim/filtered_gis)", filteredGis, true],
+            ...(otherInspectable.length > 0 ? [["Other GIS / XML in data/", otherInspectable, true]] : []),
+            ["District Profiles (data/interim/profiles)", artifacts.profiles || [], false],
+            ["Scenarios (data/interim/scenarios)", artifacts.scenarios || [], false],
+            ["Evaluations (data/results/evaluations)", artifacts.evaluations || [], false],
         ];
         const html = groups
-            .map(([title, items]) => {
+            .map(([title, items, canInspect]) => {
                 if (items.length === 0) {
                     return `<div class="inv-group"><h3>${escapeHtml(title)}</h3><div class="hint">Empty</div></div>`;
                 }
@@ -135,26 +210,58 @@
                     .map(
                         (f) =>
                             `<div class="inv-item">` +
-                            `<span>${escapeHtml(f.name)} (${f.size_kb} KB)</span>` +
+                            `<span title="${escapeHtml(f.rel_path)}">${escapeHtml(f.rel_path)} (${f.size_kb} KB)</span>` +
+                            `<span class="inv-item-actions">` +
+                            `${canInspect ? `<button type="button" class="btn btn-secondary btn-sm btn-inv-inspect" data-path="${escapeHtml(f.rel_path)}">Inspect</button>` : ""}` +
                             `<a href="/api/results/download?path=${encodeURIComponent(f.rel_path)}" target="_blank">Download</a>` +
+                            `</span>` +
                             `</div>`
                     )
                     .join("");
                 return `<div class="inv-group"><h3>${escapeHtml(title)}</h3>${rows}</div>`;
             })
             .join("");
-        document.getElementById("inventory-list").innerHTML = html;
+
+        const container = document.getElementById("inventory-list");
+        if (!container) {
+            return;
+        }
+        container.innerHTML = html;
+
+        container.querySelectorAll(".btn-inv-inspect").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                openDatasetInInspector(btn.dataset.path);
+            });
+        });
     }
 
     // ------------------ Tabs & Sub-Tabs ------------------
 
+    function activateTabAndSubtab(tabId, subtabId = null) {
+        document.querySelectorAll(".tab-btn").forEach((b) => {
+            b.classList.toggle("active", b.dataset.tab === tabId);
+        });
+        document.querySelectorAll(".tab-panel").forEach((p) => {
+            p.classList.toggle("active", p.id === tabId);
+        });
+
+        if (subtabId) {
+            const parentPanel = document.getElementById(tabId);
+            if (parentPanel) {
+                parentPanel.querySelectorAll(".subtab-btn").forEach((b) => {
+                    b.classList.toggle("active", b.dataset.subtab === subtabId);
+                });
+                parentPanel.querySelectorAll(".subtab-panel").forEach((p) => {
+                    p.classList.toggle("active", p.id === subtabId);
+                });
+            }
+        }
+    }
+
     function initTabs() {
         document.querySelectorAll(".tab-btn").forEach((btn) => {
             btn.addEventListener("click", () => {
-                document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-                document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-                btn.classList.add("active");
-                document.getElementById(btn.dataset.tab).classList.add("active");
+                activateTabAndSubtab(btn.dataset.tab);
             });
         });
 
@@ -171,6 +278,13 @@
                 if (target) {
                     target.classList.add("active");
                 }
+                // Auto-populate inspector dropdown if switched before initial fetch completed
+                if (btn.dataset.subtab === "subtab-gis-inspect") {
+                    const sel = document.getElementById("inspect-source");
+                    if (sel && sel.options.length === 0) {
+                        refreshWorkspace();
+                    }
+                }
             });
         });
     }
@@ -186,9 +300,476 @@
         });
     }
 
+    // ------------------ Tier 2 GIS Inspector & Tier 3 Spatial Slot ------------------
+
+    function openDatasetInInspector(relPath) {
+        activateTabAndSubtab("tab-gis-prep", "subtab-gis-inspect");
+        const selectEl = document.getElementById("inspect-source");
+        if (selectEl && Array.from(selectEl.options).some((o) => o.value === relPath)) {
+            selectEl.value = relPath;
+        }
+        resetInspectorForNewFile();
+        runDatasetInspect(1, true);
+    }
+
+    function resetInspectorForNewFile() {
+        inspectorState.page = 1;
+        inspectorState.columns = [];
+        inspectorState.selectedColumns = [];
+        const filtersBody = document.getElementById("inspect-filters-body");
+        if (filtersBody) {
+            filtersBody.innerHTML = "";
+        }
+        updateFilterSyncLabels();
+    }
+
+    function getInspectorSelectedColumns() {
+        const boxes = Array.from(document.querySelectorAll("#inspect-schema-table input.inspect-col-cb"));
+        if (boxes.length === 0) {
+            return null;
+        }
+        return boxes.filter((cb) => cb.checked).map((cb) => cb.value);
+    }
+
+    function getInspectorAttributeFilters() {
+        const rows = Array.from(document.querySelectorAll("#inspect-filters-body .filter-row"));
+        const filters = [];
+        rows.forEach((row) => {
+            const column = row.querySelector(".attr-col").value;
+            const operator = row.querySelector(".attr-op").value;
+            const rawVal = row.querySelector(".attr-val").value.trim();
+            if (!column) {
+                return;
+            }
+            if (operator === "is_null" || operator === "not_null") {
+                filters.push({ column, operator, value: null });
+            } else if (rawVal.length > 0) {
+                filters.push({ column, operator, value: rawVal });
+            }
+        });
+        return filters;
+    }
+
+    function updateFilterSyncLabels() {
+        const activeFilters = getInspectorAttributeFilters();
+        const selectedCols = getInspectorSelectedColumns();
+        const nonGeomTotal = inspectorState.columns.filter((c) => !c.is_geometry).length;
+
+        const filterCountEl = document.getElementById("filter-sync-filter-count");
+        if (filterCountEl) {
+            filterCountEl.textContent = `${activeFilters.length} active`;
+        }
+        const colCountEl = document.getElementById("filter-sync-col-count");
+        if (colCountEl) {
+            if (!selectedCols || selectedCols.length === 0 || selectedCols.length === nonGeomTotal) {
+                colCountEl.textContent = "all";
+            } else {
+                colCountEl.textContent = `${selectedCols.length} / ${nonGeomTotal} cols`;
+            }
+        }
+    }
+
+    function addAttributeFilterRow(defaults = {}) {
+        const nonGeom = inspectorState.columns.filter((c) => !c.is_geometry);
+        if (nonGeom.length === 0) {
+            showToast("Inspect a dataset first to load available columns.", true);
+            return;
+        }
+
+        const row = document.createElement("div");
+        row.className = "filter-row";
+
+        const colOpts = nonGeom
+            .map(
+                (c) =>
+                    `<option value="${escapeHtml(c.name)}" ${c.name === defaults.column ? "selected" : ""}>` +
+                    `${escapeHtml(c.name)} (${escapeHtml(c.dtype)})</option>`
+            )
+            .join("");
+
+        const opOpts = FILTER_OPERATORS.map(
+            ([val, label]) =>
+                `<option value="${val}" ${val === (defaults.operator || "eq") ? "selected" : ""}>${escapeHtml(label)}</option>`
+        ).join("");
+
+        row.innerHTML = `
+            <select class="attr-col">${colOpts}</select>
+            <select class="attr-op">${opOpts}</select>
+            <input type="text" class="attr-val" placeholder="Value (or comma list for 'in')" value="${escapeHtml(defaults.value ?? "")}">
+            <button type="button" class="btn btn-danger btn-remove-filter">X</button>
+        `;
+
+        const opSelect = row.querySelector(".attr-op");
+        const valInput = row.querySelector(".attr-val");
+
+        const toggleValueDisabled = () => {
+            const noVal = opSelect.value === "is_null" || opSelect.value === "not_null";
+            valInput.disabled = noVal;
+            if (noVal) {
+                valInput.value = "";
+            }
+            updateFilterSyncLabels();
+        };
+
+        opSelect.addEventListener("change", toggleValueDisabled);
+        valInput.addEventListener("input", updateFilterSyncLabels);
+        row.querySelector(".attr-col").addEventListener("change", updateFilterSyncLabels);
+        row.querySelector(".btn-remove-filter").addEventListener("click", () => {
+            row.remove();
+            updateFilterSyncLabels();
+        });
+
+        toggleValueDisabled();
+        document.getElementById("inspect-filters-body").appendChild(row);
+    }
+
+    function populateColumnDatalist(columns) {
+        const dl = document.getElementById("inspect-column-datalist");
+        if (!dl) {
+            return;
+        }
+        dl.innerHTML = columns
+            .filter((c) => !c.is_geometry)
+            .map((c) => `<option value="${escapeHtml(c.name)}"></option>`)
+            .join("");
+    }
+
+    function renderInspectorSchema(data) {
+        const nonGeomCount = data.columns.filter((c) => !c.is_geometry).length;
+        document.getElementById("inspect-col-summary").textContent =
+            `${data.selected_columns.length} / ${nonGeomCount} attribute columns selected`;
+
+        const profileNote = document.getElementById("inspect-profile-note");
+        if (data.profile_sample_size > 0) {
+            profileNote.textContent = data.profile_sampled
+                ? `Profiles computed on first ${data.profile_sample_size.toLocaleString()} rows (bounded for speed)`
+                : `Exact column profiles across all ${data.profile_sample_size.toLocaleString()} rows`;
+        } else {
+            profileNote.textContent = "";
+        }
+
+        const selectedSet = new Set(data.selected_columns);
+        const rowsHtml = data.columns
+            .map((col) => {
+                const checkboxCell = col.is_geometry
+                    ? '<span class="tag-geom">geom</span>'
+                    : `<input type="checkbox" class="inspect-col-cb" value="${escapeHtml(col.name)}" ${selectedSet.has(col.name) ? "checked" : ""}>`;
+                const nullText =
+                    col.null_rate_pct !== null && col.null_rate_pct !== undefined
+                        ? `${col.null_rate_pct}% (${col.null_count ?? 0})`
+                        : "-";
+                const rangeText =
+                    col.min_val !== null && col.min_val !== undefined
+                        ? `${col.min_val} .. ${col.max_val}`
+                        : "-";
+                const sampleText =
+                    Array.isArray(col.sample_values) && col.sample_values.length > 0
+                        ? col.sample_values.map((v) => String(v)).join(", ")
+                        : "-";
+
+                return (
+                    `<tr>` +
+                    `<td>${checkboxCell}</td>` +
+                    `<td><strong>${escapeHtml(col.name)}</strong></td>` +
+                    `<td><code>${escapeHtml(col.dtype)}</code></td>` +
+                    `<td>${escapeHtml(nullText)}</td>` +
+                    `<td>${escapeHtml(col.unique_count ?? "-")}</td>` +
+                    `<td>${escapeHtml(rangeText)}</td>` +
+                    `<td class="sample-cell" title="${escapeHtml(sampleText)}">${escapeHtml(sampleText)}</td>` +
+                    `</tr>`
+                );
+            })
+            .join("");
+
+        const wrap = document.getElementById("inspect-schema-table");
+        wrap.innerHTML =
+            `<table><thead><tr>` +
+            `<th>Show</th><th>Column</th><th>Type</th><th>Nulls</th><th>Unique</th><th>Min .. Max</th><th>Sample Values</th>` +
+            `</tr></thead><tbody>${rowsHtml}</tbody></table>`;
+
+        wrap.querySelectorAll("input.inspect-col-cb").forEach((cb) => {
+            cb.addEventListener("change", () => {
+                const count = getInspectorSelectedColumns().length;
+                document.getElementById("inspect-col-summary").textContent =
+                    `${count} / ${nonGeomCount} attribute columns selected`;
+                updateFilterSyncLabels();
+            });
+        });
+
+        document.getElementById("inspect-schema-details").classList.remove("hidden");
+        document.getElementById("inspect-filters-section").classList.remove("hidden");
+    }
+
+    function renderInspectorMetaAndSpatial(data) {
+        const metaEl = document.getElementById("inspect-meta");
+        const kpis = [
+            ["Format / Engine", `${data.file_format} (${data.engine})`],
+            ["CRS", data.crs || "None"],
+            ["Total Rows", data.total_rows !== null ? data.total_rows.toLocaleString() : "Streaming"],
+            ["Matched Rows", data.filtered_rows.toLocaleString()],
+            ["Columns", data.columns.length],
+            ["Geometry", data.has_geometry ? (data.geometry_type || data.geometry_column) : "None"],
+        ];
+        metaEl.innerHTML = kpis
+            .map(
+                ([label, val]) =>
+                    `<div class="kpi-card"><div class="kpi-label">${escapeHtml(label)}</div>` +
+                    `<div class="kpi-value">${escapeHtml(val)}</div></div>`
+            )
+            .join("");
+        metaEl.classList.remove("hidden");
+
+        // Populate Tier 3 spatial map slot metadata attributes
+        const extent = data.spatial_extent || {};
+        const providers = data.available_spatial_providers || [];
+        const statusEl = document.getElementById("inspect-map-status");
+        statusEl.textContent =
+            providers.length > 0
+                ? `Active provider(s): ${providers.join(", ")}`
+                : "Metadata ready; no Tier 3 spatial renderer plugin registered yet.";
+
+        const mapMetaEl = document.getElementById("inspect-map-meta");
+        const bboxWgs = extent.bbox_wgs84 ? `[${extent.bbox_wgs84.join(", ")}]` : "Unavailable";
+        const bboxNat = extent.bbox_native ? `[${extent.bbox_native.join(", ")}]` : "Unavailable";
+        const centerWgs = extent.center_wgs84 ? `[${extent.center_wgs84.join(", ")}]` : "Unavailable";
+
+        mapMetaEl.innerHTML =
+            `<span><strong>WGS84 BBox:</strong> <code>${escapeHtml(bboxWgs)}</code></span>` +
+            `<span><strong>Center (lon, lat):</strong> <code>${escapeHtml(centerWgs)}</code></span>` +
+            `<span><strong>Native BBox:</strong> <code>${escapeHtml(bboxNat)}</code></span>`;
+
+        const canvas = document.getElementById("inspect-map-canvas");
+        canvas.dataset.sourcePath = inspectorState.sourcePath || "";
+        canvas.dataset.crs = extent.crs || "";
+        canvas.dataset.bboxWgs84 = extent.bbox_wgs84 ? JSON.stringify(extent.bbox_wgs84) : "";
+        canvas.dataset.centerWgs84 = extent.center_wgs84 ? JSON.stringify(extent.center_wgs84) : "";
+    }
+
+    async function runDatasetInspect(page = 1, includeProfiles = false) {
+        const sourceEl = document.getElementById("inspect-source");
+        const sourcePath = sourceEl ? sourceEl.value : "";
+        if (!sourcePath) {
+            showToast("Select a GIS, Parquet, XML, or CSV file to inspect.", true);
+            return;
+        }
+
+        const isNewFile = inspectorState.sourcePath !== sourcePath;
+        if (isNewFile) {
+            inspectorState.sourcePath = sourcePath;
+            resetInspectorForNewFile();
+            includeProfiles = true;
+        }
+
+        const pageSize = parseInt(document.getElementById("inspect-page-size").value, 10) || 50;
+        const selectedColumns = isNewFile ? null : getInspectorSelectedColumns();
+        if (selectedColumns !== null && selectedColumns.length === 0) {
+            showToast("Select at least one non-geometry column.", true);
+            return;
+        }
+
+        const attributeFilters = getInspectorAttributeFilters();
+        const payload = {
+            source_path: sourcePath,
+            page,
+            page_size: pageSize,
+            selected_columns: selectedColumns,
+            attribute_filters: attributeFilters.length > 0 ? attributeFilters : null,
+            include_profiles: includeProfiles,
+            include_rows: true,
+        };
+
+        try {
+            const data = await apiJson("/api/pipelines/gis/inspect", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+
+            inspectorState.page = data.page;
+            inspectorState.totalPages = data.total_pages;
+            inspectorState.selectedColumns = data.selected_columns;
+            inspectorState.spatialExtent = data.spatial_extent;
+            inspectorState.availableSpatialProviders = data.available_spatial_providers || [];
+
+            if (includeProfiles || inspectorState.columns.length === 0) {
+                inspectorState.columns = data.columns;
+                renderInspectorSchema(data);
+                populateColumnDatalist(data.columns);
+            }
+
+            renderInspectorMetaAndSpatial(data);
+            updateFilterSyncLabels();
+
+            // Render paginated table
+            const startIdx = data.filtered_rows === 0 ? 0 : (data.page - 1) * data.page_size + 1;
+            const endIdx = Math.min(data.page * data.page_size, data.filtered_rows);
+            document.getElementById("inspect-page-info").textContent =
+                `Page ${data.page} of ${data.total_pages} (showing ${startIdx}-${endIdx} of ${data.filtered_rows.toLocaleString()} matched rows)`;
+            document.getElementById("inspect-page-jump").value = String(data.page);
+            document.getElementById("inspect-page-jump").max = String(data.total_pages);
+            document.getElementById("btn-page-prev").disabled = data.page <= 1;
+            document.getElementById("btn-page-next").disabled = data.page >= data.total_pages;
+            document.getElementById("inspect-pager").classList.remove("hidden");
+
+            document.getElementById("inspect-table-wrap").innerHTML = renderDataTable(
+                data.rows,
+                data.selected_columns
+            );
+            showToast(`Inspected ${data.file_name} (${data.filtered_rows.toLocaleString()} matched rows)`);
+        } catch (err) {
+            showToast(`Inspect error: ${err.message}`, true);
+        }
+    }
+
+    function initInspector() {
+        const inspectSource = document.getElementById("inspect-source");
+        if (!inspectSource) {
+            return;
+        }
+
+        inspectSource.addEventListener("change", () => {
+            inspectorState.sourcePath = null;
+            resetInspectorForNewFile();
+        });
+
+        document.getElementById("btn-run-inspect").addEventListener("click", () => {
+            runDatasetInspect(1, true);
+        });
+
+        document.getElementById("btn-apply-inspect").addEventListener("click", () => {
+            runDatasetInspect(1, false);
+        });
+
+        document.getElementById("btn-apply-filters").addEventListener("click", () => {
+            runDatasetInspect(1, false);
+        });
+
+        document.getElementById("btn-add-attr-filter").addEventListener("click", () => {
+            addAttributeFilterRow();
+        });
+
+        document.getElementById("btn-clear-attr-filters").addEventListener("click", () => {
+            document.getElementById("inspect-filters-body").innerHTML = "";
+            updateFilterSyncLabels();
+            if (inspectorState.sourcePath) {
+                runDatasetInspect(1, false);
+            }
+        });
+
+        document.getElementById("btn-cols-all").addEventListener("click", () => {
+            document.querySelectorAll("#inspect-schema-table input.inspect-col-cb").forEach((cb) => {
+                cb.checked = true;
+            });
+            updateFilterSyncLabels();
+            if (inspectorState.sourcePath) {
+                runDatasetInspect(1, false);
+            }
+        });
+
+        document.getElementById("btn-cols-core").addEventListener("click", () => {
+            let matchedAny = false;
+            document.querySelectorAll("#inspect-schema-table input.inspect-col-cb").forEach((cb) => {
+                const keep = CORE_ALKIS_COLUMNS.has(cb.value);
+                cb.checked = keep;
+                if (keep) matchedAny = true;
+            });
+            if (!matchedAny) {
+                showToast("No standard ALKIS core columns matched; keeping selection empty.", true);
+                return;
+            }
+            updateFilterSyncLabels();
+            if (inspectorState.sourcePath) {
+                runDatasetInspect(1, false);
+            }
+        });
+
+        document.getElementById("btn-cols-none").addEventListener("click", () => {
+            document.querySelectorAll("#inspect-schema-table input.inspect-col-cb").forEach((cb) => {
+                cb.checked = false;
+            });
+            updateFilterSyncLabels();
+        });
+
+        document.getElementById("btn-page-prev").addEventListener("click", () => {
+            if (inspectorState.page > 1) {
+                runDatasetInspect(inspectorState.page - 1, false);
+            }
+        });
+
+        document.getElementById("btn-page-next").addEventListener("click", () => {
+            if (inspectorState.page < inspectorState.totalPages) {
+                runDatasetInspect(inspectorState.page + 1, false);
+            }
+        });
+
+        document.getElementById("btn-page-go").addEventListener("click", () => {
+            const target = parseInt(document.getElementById("inspect-page-jump").value, 10);
+            if (!Number.isNaN(target) && target >= 1) {
+                runDatasetInspect(Math.min(target, inspectorState.totalPages), false);
+            }
+        });
+
+        document.getElementById("btn-toggle-map-slot").addEventListener("click", () => {
+            document.getElementById("inspect-map-slot").classList.toggle("hidden");
+        });
+
+        document.getElementById("btn-request-spatial-preview").addEventListener("click", async () => {
+            const sourcePath = document.getElementById("inspect-source").value;
+            if (!sourcePath) {
+                showToast("Select a GIS dataset first.", true);
+                return;
+            }
+            const filters = getInspectorAttributeFilters();
+            const payload = {
+                source_path: sourcePath,
+                bbox: inspectorState.spatialExtent ? inspectorState.spatialExtent.bbox_wgs84 : null,
+                filters: filters.length > 0 ? filters : null,
+            };
+
+            try {
+                const res = await apiJson("/api/pipelines/gis/spatial-preview", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload),
+                });
+                const canvas = document.getElementById("inspect-map-canvas");
+                if (res.image_data_uri) {
+                    canvas.innerHTML = `<img src="${escapeHtml(res.image_data_uri)}" alt="Spatial Map Preview">`;
+                } else {
+                    canvas.innerHTML = `<pre>${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
+                }
+            } catch (err) {
+                showToast(`Spatial preview: ${err.message}`, true);
+            }
+        });
+
+        document.getElementById("btn-sync-from-inspector").addEventListener("click", () => {
+            const currentSource = document.getElementById("inspect-source").value;
+            const filterSource = document.getElementById("filter-source");
+            if (currentSource && Array.from(filterSource.options).some((o) => o.value === currentSource)) {
+                filterSource.value = currentSource;
+            }
+            const outNameEl = document.getElementById("filter-output-name");
+            if (currentSource && outNameEl.value.trim().length === 0) {
+                const stem = currentSource.split("/").pop().replace(/\.[^.]+$/, "");
+                outNameEl.value = `${stem}_filtered`;
+            }
+            const filters = getInspectorAttributeFilters();
+            document.getElementById("filter-use-inspector-filters").checked = filters.length > 0;
+            const selCols = getInspectorSelectedColumns();
+            const nonGeomTotal = inspectorState.columns.filter((c) => !c.is_geometry).length;
+            document.getElementById("filter-use-inspector-columns").checked =
+                Boolean(selCols && selCols.length > 0 && selCols.length < nonGeomTotal);
+            updateFilterSyncLabels();
+            showToast("Synced source file, columns, and attribute filters from Inspector");
+        });
+    }
+
     // ------------------ GIS Upload, Filtering & Conversion ------------------
 
     function initTab1() {
+        initInspector();
+
         document.getElementById("form-upload").addEventListener("submit", async (e) => {
             e.preventDefault();
             const fileInput = document.getElementById("upload-file");
@@ -217,6 +798,11 @@
             e.preventDefault();
             const limitRaw = document.getElementById("filter-limit-rows").value;
             const archetypes = getCheckedValues("filter-archetypes");
+            const useInspectorFilters = document.getElementById("filter-use-inspector-filters").checked;
+            const useInspectorCols = document.getElementById("filter-use-inspector-columns").checked;
+            const activeFilters = useInspectorFilters ? getInspectorAttributeFilters() : [];
+            const selectedCols = useInspectorCols ? getInspectorSelectedColumns() : null;
+
             const payload = {
                 source_path: document.getElementById("filter-source").value,
                 output_name: document.getElementById("filter-output-name").value,
@@ -227,6 +813,8 @@
                 only_high_confidence: document.getElementById("filter-high-conf").checked,
                 preserve_solar_column: document.getElementById("filter-keep-solar").checked,
                 target_archetypes: archetypes.length > 0 ? archetypes : null,
+                attribute_filters: activeFilters.length > 0 ? activeFilters : null,
+                selected_columns: selectedCols && selectedCols.length > 0 ? selectedCols : null,
                 limit_rows: limitRaw ? parseInt(limitRaw, 10) : null,
                 random_sample: document.getElementById("filter-random-sample").checked,
                 seed: parseInt(document.getElementById("filter-seed").value || "42", 10),
@@ -239,10 +827,14 @@
                     body: JSON.stringify(payload),
                 });
                 const out = document.getElementById("gis-filter-output");
+                const attrSegment =
+                    res.attribute_filtered_rows !== undefined
+                        ? ` -> Attribute: ${res.attribute_filtered_rows}`
+                        : "";
                 out.innerHTML =
                     `<p>Saved <strong>${escapeHtml(res.saved_path)}</strong> | ` +
                     `Initial: ${res.initial_rows} -> Residential: ${res.residential_valid_rows} -> ` +
-                    `Archetype: ${res.archetype_filtered_rows} -> Final: <strong>${res.final_rows}</strong> ` +
+                    `Archetype: ${res.archetype_filtered_rows}${attrSegment} -> Final: <strong>${res.final_rows}</strong> ` +
                     `<a href="/api/results/download?path=${encodeURIComponent(res.saved_path)}">Download</a></p>` +
                     `<div class="table-wrap">${renderDataTable(res.preview, res.columns)}</div>`;
                 out.classList.remove("hidden");
@@ -463,6 +1055,9 @@
         try {
             const jobs = await apiJson("/api/simulation/jobs");
             const container = document.getElementById("sim-jobs-list");
+            if (!container) {
+                return;
+            }
             if (!jobs || jobs.length === 0) {
                 container.innerHTML = '<p class="hint">No simulation jobs submitted yet.</p>';
                 return;
@@ -661,7 +1256,10 @@
         initTab3();
         initTab4();
         initTab5();
-        document.getElementById("btn-refresh-all").addEventListener("click", refreshWorkspace);
+        const refreshBtn = document.getElementById("btn-refresh-all");
+        if (refreshBtn) {
+            refreshBtn.addEventListener("click", refreshWorkspace);
+        }
         refreshWorkspace();
     });
 })();

@@ -15,9 +15,24 @@ from src.core.gis_loader import DataValidationError
 # Configure module-level logger
 _log = logging.getLogger(__name__)
 
-# Supported GIS and configuration file extensions for upload and discovery
-ALLOWED_GIS_EXTENSIONS: Set[str] = {".parquet", ".geojson", ".json", ".gpkg", ".shp", ".gml"}
-ALLOWED_UPLOAD_EXTENSIONS: Set[str] = ALLOWED_GIS_EXTENSIONS | {".csv", ".env"}
+# Supported GIS, XML, and configuration file extensions for upload and discovery
+ALLOWED_GIS_EXTENSIONS: Set[str] = {
+    ".parquet",
+    ".pq",
+    ".geoparquet",
+    ".geojson",
+    ".json",
+    ".gpkg",
+    ".shp",
+    ".gml",
+    ".fgb",
+    ".kml",
+}
+SPATIAL_INSPECT_EXTENSIONS: Set[str] = (ALLOWED_GIS_EXTENSIONS - {".json"}) | {".xml"}
+ALLOWED_UPLOAD_EXTENSIONS: Set[str] = ALLOWED_GIS_EXTENSIONS | {".xml", ".csv", ".env"}
+
+# Ignored directory names when recursively discovering workspace artifacts
+_IGNORED_DIR_NAMES: Set[str] = {"__pycache__", ".ipynb_checkpoints", ".git"}
 
 # Logical workspace subdirectories relative to project root
 WORKSPACE_SUBDIRS: Dict[str, Path] = {
@@ -146,7 +161,7 @@ def resolve_safe_data_path(
 
 def list_workspace_artifacts(project_root: Path) -> Dict[str, List[Dict[str, object]]]:
     """
-    Discover available raw, interim, and results artifacts across the workspace data hierarchy.
+    Discover available raw, interim, inspectable, profile, scenario, simulation, and evaluation files.
 
     Params:
         project_root: Absolute project root Path
@@ -157,11 +172,16 @@ def list_workspace_artifacts(project_root: Path) -> Dict[str, List[Dict[str, obj
     """
     dirs = ensure_data_directories(project_root)
     root = Path(project_root).expanduser().resolve()
+    data_root = (root / "data").resolve()
 
-    raw_gis = _scan_files(dirs["raw"], root, ALLOWED_GIS_EXTENSIONS)
-    raw_env = _scan_files(dirs["raw"], root, {".env"}, include_dot_env_prefix=True)
-    filtered_gis = _scan_files(dirs["filtered_gis"], root, ALLOWED_GIS_EXTENSIONS | {".csv"})
+    # Scan raw and filtered GIS folders recursively so nested dataset subfolders are discovered
+    raw_gis = _scan_files(dirs["raw"], root, ALLOWED_GIS_EXTENSIONS, recursive=True)
+    raw_env = _scan_files(dirs["raw"], root, {".env"}, include_dot_env_prefix=True, recursive=True)
+    filtered_gis = _scan_files(dirs["filtered_gis"], root, ALLOWED_GIS_EXTENSIONS | {".csv"}, recursive=True)
     profiles = _scan_files(dirs["profiles"], root, {".json"})
+
+    # Discover every Parquet, GeoDataFrame vector file, or XML saved anywhere inside data/
+    inspectable_gis = _discover_inspectable_data_files(data_root, root, raw_gis, filtered_gis)
 
     # Exclude sidecar preprocessing reports from primary scenario list
     scenarios = [
@@ -181,6 +201,7 @@ def list_workspace_artifacts(project_root: Path) -> Dict[str, List[Dict[str, obj
         "raw_gis": raw_gis,
         "env_files": raw_env,
         "filtered_gis": filtered_gis,
+        "inspectable_gis": inspectable_gis,
         "profiles": profiles,
         "scenarios": scenarios,
         "reports": reports,
@@ -241,20 +262,56 @@ def discover_simulated_scenarios(
 
 # ------------------ Helper Functions ------------------
 
+def _discover_inspectable_data_files(
+    data_root: Path,
+    project_root: Path,
+    raw_gis: List[Dict[str, object]],
+    filtered_gis: List[Dict[str, object]],
+) -> List[Dict[str, object]]:
+    """
+    Collect all Parquet, vector GIS, XML, and filtered tabular files anywhere inside data/.
+
+    Params:
+        data_root: Resolved Path to project_root/data
+        project_root: Resolved Path to repository root
+        raw_gis: Already discovered raw GIS files under data/raw/
+        filtered_gis: Already discovered filtered GIS/CSV files under data/interim/filtered_gis/
+    Returns:
+        Deduplicated list of file metadata dictionaries sorted by relative path
+    Raises:
+        None
+    """
+    all_spatial_and_xml = _scan_files(
+        data_root,
+        project_root,
+        SPATIAL_INSPECT_EXTENSIONS,
+        recursive=True,
+    )
+
+    by_rel_path: Dict[str, Dict[str, object]] = {}
+    for entry in all_spatial_and_xml + raw_gis + filtered_gis:
+        rel = str(entry["rel_path"])
+        by_rel_path[rel] = entry
+
+    return [by_rel_path[key] for key in sorted(by_rel_path.keys())]
+
+
 def _scan_files(
     folder: Path,
     project_root: Path,
     allowed_suffixes: Set[str],
     include_dot_env_prefix: bool = False,
+    recursive: bool = False,
 ) -> List[Dict[str, object]]:
     """
-    Scan a workspace folder non-recursively and return sorted file metadata dictionaries.
+    Scan a workspace folder (optionally recursively) and return sorted file metadata dictionaries.
 
     Params:
         folder: Directory Path to scan
         project_root: Project root Path for computing portable POSIX relative paths
         allowed_suffixes: Set of lowercase file suffixes to include
         include_dot_env_prefix: If True, also include DistrictGenerator '.env.CONFIG.*' files
+        recursive: If True, descend into nested subdirectories
     Returns:
         List of file metadata dictionaries ('name', 'rel_path', 'size_kb')
     Raises:
@@ -263,21 +320,36 @@ def _scan_files(
     if not folder.is_dir():
         return []
 
+    iterator = folder.rglob("*") if recursive else folder.iterdir()
     records: List[Dict[str, object]] = []
-    for path in sorted(folder.iterdir()):
+
+    for path in iterator:
         if not path.is_file() or path.name == ".gitkeep":
             continue
+        if any(part in _IGNORED_DIR_NAMES for part in path.parts):
+            continue
+
         is_allowed = path.suffix.lower() in allowed_suffixes or (
             include_dot_env_prefix and path.name.startswith(".env")
         )
         if not is_allowed:
             continue
+
+        try:
+            rel_posix = path.resolve().relative_to(project_root).as_posix()
+        except ValueError:
+            try:
+                rel_posix = path.relative_to(project_root).as_posix()
+            except ValueError:
+                _log.warning(f"Skipping file outside project_root: {path}")
+                continue
+
         records.append(
             {
                 "name": path.name,
-                "rel_path": path.relative_to(project_root).as_posix(),
+                "rel_path": rel_posix,
                 "size_kb": round(path.stat().st_size / 1024.0, 2),
             }
         )
 
-    return records
+    return sorted(records, key=lambda item: str(item["rel_path"]))
